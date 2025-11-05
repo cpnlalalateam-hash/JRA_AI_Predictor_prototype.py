@@ -1,0 +1,536 @@
+"""
+JRA_AI_Predictor_prototype.py
+
+目的: 中央競馬（JRA）向けのAI連携型予想アプリのプロトタイプバックエンド。
+構成:
+ 1) データ読み込み (CSV 想定)
+ 2) シンプルな特徴量生成 (ローテーション、直前成績、騎手成績、馬場適性フラグ等)
+ 3) XGBoost による学習（分類: 1着/2着/3着などの確率予測）
+ 4) FastAPI による予測API (/predict)
+ 5) モデル保存・読み込み、簡易スコア（勝率）返却
+
+※ このファイルはプロトタイプです。実運用時はデータ取得（JRA-VAN, netkeiba 等の有料APIやスクレイピングの整備）、
+   バリデーション、モニタリング、説明可能性(Shapley等)、公平性評価、法的確認(著作権/利用規約)を行ってください。
+
+必要パッケージ (pip install):
+  pandas, numpy, scikit-learn, xgboost, fastapi, uvicorn[standard], pydantic
+  （説明変数の可視化や解釈には shap や eli5 などを追加検討）
+
+使い方（ローカルテスト）:
+ 1) 学習用CSVを用意: see `sample_train.csv` format below
+ 2) python JRA_AI_Predictor_prototype.py --train sample_train.csv --model_out model.xgb
+ 3) uvicorn JRA_AI_Predictor_prototype:app --reload --port 8000
+ 4) POST /predict に JSON を投げる
+
+CSV (sample_train.csv) の想定カラム:
+  race_id,horse_id,horse_name,date,course,dist,ground,weight,age,sex,jockey,trainer,
+  last_pos (直近の着順), last_time (タイム差)、recent_form_score (任意スコア),
+  odds, finish_pos (目的変数: 1,2,3,4,...,0=未出走)
+
+予測API 入力JSON例 (single race):
+{
+  "race_id": "20251105-10",
+  "horses": [
+    {"horse_id":"H001","horse_name":"A","age":5,"sex":"M","jockey":"J1","trainer":"T1","weight":58,"last_pos":3,"recent_form_score":72,"dist":1800,"ground":"good","odds":4.2},
+    ...
+  ]
+}
+
+返却例:
+{
+  "race_id": "20251105-10",
+  "predictions": [
+    {"horse_id":"H001","prob_win":0.28,"rank_score":0.84},
+    ...
+  ]
+}
+
+
+--- 実装 ---
+"""
+
+from typing import List, Optional, Dict, Any
+import argparse
+import os
+import json
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import log_loss
+import xgboost as xgb
+from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException
+
+# -------------------------
+# ヘルパー / 特徴量処理
+# -------------------------
+
+def simple_feature_engineering(df: pd.DataFrame) -> pd.DataFrame:
+    """最低限の特徴量生成: カテゴリを数値化、ローテーションや過去成績を扱う。
+    df は訓練データ、または予測用データ（horses 列）として渡す想定。
+    """
+    out = df.copy()
+
+    # コース・馬場のラベル化
+    for col in ["course", "ground", "sex", "jockey", "trainer"]:
+        if col in out.columns:
+            out[col] = out[col].fillna("NA").astype(str)
+            le = LabelEncoder()
+            out[col + "__le"] = le.fit_transform(out[col])
+
+    # 年齢・斤量・距離はそのまま
+    for numeric in ["age", "weight", "dist", "odds", "recent_form_score", "last_pos"]:
+        if numeric in out.columns:
+            out[numeric] = pd.to_numeric(out[numeric], errors='coerce').fillna(-1)
+
+    # ローテーション: レース間隔（日数）があれば
+    if "days_since_last" in out.columns:
+        out["freshness"] = np.log1p(out["days_since_last"].astype(float))
+    else:
+        out["freshness"] = 0.0
+
+    # シンプルな相互作用: 斤量×距離, 過去着順の逆数
+    out["weight_times_dist"] = out.get("weight", 0) * out.get("dist", 0)
+    out["inv_last_pos"] = 1.0 / (1.0 + out.get("last_pos", 99))
+
+    # 最終的な特徴列
+    feature_cols = [c for c in out.columns if c.endswith("__le") or c in ["age","weight","dist","odds","recent_form_score","last_pos","freshness","weight_times_dist","inv_last_pos"]]
+
+    return out, feature_cols
+
+# -------------------------
+# モデル学習 / 保存
+# -------------------------
+
+def train_xgb_model(train_csv: str, model_out: str = "model.xgb") -> Dict[str, Any]:
+    df = pd.read_csv(train_csv)
+
+    # 必要なカラムチェック
+    required = ["horse_id","race_id","finish_pos"]
+    for r in required:
+        if r not in df.columns:
+            raise ValueError(f"Missing required column: {r}")
+
+    # 目的変数: 勝ち(1) vs 非勝ち(0) の2値に簡略化 -- 商用では多クラス化可能
+    df["target_win"] = (df["finish_pos"] == 1).astype(int)
+
+    df_fe, feature_cols = simple_feature_engineering(df)
+
+    X = df_fe[feature_cols].fillna(-1)
+    y = df_fe["target_win"].values
+
+    X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+    dtrain = xgb.DMatrix(X_train, label=y_train)
+    dval = xgb.DMatrix(X_val, label=y_val)
+
+    params = {
+        "objective": "binary:logistic",
+        "eval_metric": "logloss",
+        "eta": 0.05,
+        "max_depth": 5,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "seed": 42
+    }
+
+    evallist = [(dtrain, 'train'), (dval, 'eval')]
+
+    bst = xgb.train(params, dtrain, num_boost_round=500, evals=evallist, early_stopping_rounds=30, verbose_eval=False)
+
+    # 保存
+    bst.save_model(model_out)
+
+    # バージョン情報を返す
+    score = bst.predict(dval)
+    ll = log_loss(y_val, score)
+
+    return {"model_path": os.path.abspath(model_out), "val_logloss": float(ll), "feature_cols": feature_cols}
+
+# -------------------------
+# 予測用ラッパー
+# -------------------------
+
+class HorseInput(BaseModel):
+    horse_id: str
+    horse_name: Optional[str]
+    age: Optional[int]
+    sex: Optional[str]
+    jockey: Optional[str]
+    trainer: Optional[str]
+    weight: Optional[float]
+    last_pos: Optional[int]
+    recent_form_score: Optional[float]
+    dist: Optional[int]
+    course: Optional[str]
+    ground: Optional[str]
+    odds: Optional[float]
+    days_since_last: Optional[int]
+
+class RaceRequest(BaseModel):
+    race_id: str
+    horses: List[HorseInput]
+
+# グローバルモデルオブジェクト（簡易）
+MODEL = None
+FEATURE_COLS = []
+
+app = FastAPI(title="JRA AI Predictor Prototype")
+
+
+def load_model(path: str = "model.xgb"):
+    global MODEL, FEATURE_COLS
+    if not os.path.exists(path):
+        raise FileNotFoundError("Model file not found: " + path)
+    MODEL = xgb.Booster()
+    MODEL.load_model(path)
+    # NOTE: feature cols should be saved/loaded in production. Here we try to infer or expect a sidecar JSON
+    sidecar = path + ".meta.json"
+    if os.path.exists(sidecar):
+        meta = json.load(open(sidecar))
+        FEATURE_COLS = meta.get("feature_cols", [])
+    else:
+        FEATURE_COLS = []
+
+
+@app.post("/predict")
+async def predict(rq: RaceRequest):
+    if MODEL is None:
+        raise HTTPException(status_code=500, detail="Model not loaded")
+
+    # build df
+    records = []
+    for h in rq.horses:
+        rec = h.dict()
+        records.append(rec)
+    df = pd.DataFrame.from_records(records)
+
+    df_fe, feature_cols_local = simple_feature_engineering(df)
+
+    # if FEATURE_COLS exists, align; else use local
+    use_cols = FEATURE_COLS if FEATURE_COLS else feature_cols_local
+    # guard: keep only columns present
+    use_cols = [c for c in use_cols if c in df_fe.columns]
+    X = df_fe[use_cols].fillna(-1)
+
+    dmat = xgb.DMatrix(X)
+    probs = MODEL.predict(dmat)
+
+    # normalise to sum-to-1 across horses for "race win probability" heuristic
+    if probs.sum() > 0:
+        probs_norm = probs / probs.sum()
+    else:
+        probs_norm = probs
+
+    # rank_score は単純に確率のスコアをそのまま使用
+    out = []
+    for i, h in enumerate(rq.horses):
+        out.append({
+            "horse_id": h.horse_id,
+            "horse_name": h.horse_name,
+            "prob_win": float(probs_norm[i]) if np.isfinite(probs_norm[i]) else 0.0,
+            "raw_score": float(probs[i])
+        })
+
+    # ソートして返却
+    out_sorted = sorted(out, key=lambda x: x["prob_win"], reverse=True)
+
+    return {"race_id": rq.race_id, "predictions": out_sorted}
+
+
+# -------------------------
+# コマンドラインインターフェース
+# -------------------------
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train or manage the JRA AI prototype model")
+    parser.add_argument("--train", help="path to training CSV to train model")
+    parser.add_argument("--model_out", default="model.xgb", help="path to output model")
+    parser.add_argument("--save_meta", action='store_true', help="save feature meta JSON next to model")
+    args = parser.parse_args()
+
+    if args.train:
+        print("Training model on:", args.train)
+        info = train_xgb_model(args.train, model_out=args.model_out)
+        print("Training finished:", info)
+        if args.save_meta:
+            meta = {"feature_cols": info.get("feature_cols", [])}
+            with open(args.model_out + ".meta.json", "w") as f:
+                json.dump(meta, f)
+            print("Saved meta to:", args.model_out + ".meta.json")
+    else:
+        # 起動時にモデルを自動で読み込めるようにする
+        if os.path.exists("model.xgb"):
+            try:
+                load_model("model.xgb")
+                print("Model loaded: model.xgb")
+            except Exception as e:
+                print("Failed to load model.xgb:", e)
+        else:
+            print("No model found. Use --train to train one or place model.xgb in the folder.")
+
+
+# --- 補足メモ ---------------------------------------------------------------
+# 1) 多クラスで『1着/2着/3着』の確率を予測する場合は objective を multi:softprob にする
+# 2) 'race-level'の交差検証を行う（同一レースの馬を分割せずに）ことが重要
+# 3) 重要機能: 距離適性（過去同距離成績），馬場別成績，騎手との相性（ジョッキーごとの勝率），
+#    調教映像からの派生スコア（映像解析）などを段階的に追加
+# 4) デプロイ: Dockerize して、GCP/AWS/GKE などにデプロイ。モデル更新パイプラインをCIに組み込む。
+# 5) フロントエンド: Next.js またはシンプルなHTML+JSで /predict を呼び出して結果を表示。
+# ---------------------------------------------------------------------------
+
+# --- Render: Step-by-step デプロイ手順 (Docker) ---
+# 1) GitHub にリポジトリを作成して、このリポジトリのファイル一式を push してください。
+#    - `git init` -> `git add .` -> `git commit -m "initial"` -> `git branch -M main` -> `git remote add origin <your-repo-url>` -> `git push -u origin main`
+# 2) Render アカウントを作成（またはログイン）します。
+# 3) Render ダッシュボードで "New" -> "Web Service" を選択します。
+# 4) Connect repository を使って GitHub リポジトリを選択。
+# 5) Environment: Docker
+#    - Branch: main
+#    - Name: jra-ai-predictor (任意)
+#    - Dockerfile があるため Start Command は不要（Dockerfile の CMD が使われます）。
+#    - Port: 8000
+# 6) Create を押すと Render がビルドを開始します。ビルドログを確認し、成功すると公開 URL が発行されます。
+# 7) 発行された URL（例: https://jra-ai-predictor.onrender.com）をメモしてください。これが API のエンドポイントです。
+# 8) model.xgb を最初にデプロイしたい場合は、`model/` フォルダに model.xgb と model.xgb.meta.json を置いて commit/push してください。
+#    - 注意: 大きいファイルは Git LFS の使用または外部ストレージ（S3）からダウンロードする起動スクリプトを用意する方法が良いです。
+# 9) 動作確認: `curl -X POST https://<your-url>/predict -H "Content-Type: application/json" -d @sample_request.json`
+
+# --- Next.js フロントエンド: 最小実装ファイル ---
+# /frontend/package.json
+# (この frontend ディレクトリで `npm install` して build/export します)
+
+# package.json
+{
+  "name": "jra-ai-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "export": "next export"
+  },
+  "dependencies": {
+    "next": "13.4.7",
+    "react": "18.2.0",
+    "react-dom": "18.2.0",
+    "swr": "2.2.0"
+  }
+}
+
+# /frontend/pages/_app.js
+import '../styles/globals.css'
+
+export default function App({ Component, pageProps }) {
+  return <Component {...pageProps} />
+}
+
+# /frontend/pages/index.js
+import { useState } from 'react'
+
+export default function Home() {
+  const [apiUrl, setApiUrl] = useState('https://<YOUR-RENDER-URL>')
+  const [raceId, setRaceId] = useState('20251105-10')
+  const [horsesJson, setHorsesJson] = useState('[{"horse_id":"H001","horse_name":"A","age":5,"sex":"M","jockey":"J1","trainer":"T1","weight":58,"last_pos":3,"recent_form_score":72,"dist":1800,"ground":"good","odds":4.2}]')
+  const [result, setResult] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
+
+  const callPredict = async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const horses = JSON.parse(horsesJson)
+      const body = { race_id: raceId, horses }
+      const res = await fetch(apiUrl + '/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      })
+      if (!res.ok) throw new Error('API Error: ' + res.status)
+      const data = await res.json()
+      setResult(data)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="container">
+      <h1>LaLaLa の JRA AI 予想</h1>
+      <label>API Base URL (Render):</label>
+      <input value={apiUrl} onChange={e=>setApiUrl(e.target.value)} />
+
+      <label>Race ID:</label>
+      <input value={raceId} onChange={e=>setRaceId(e.target.value)} />
+
+      <label>Horses JSON (配列):</label>
+      <textarea value={horsesJson} onChange={e=>setHorsesJson(e.target.value)} rows={8} />
+
+      <button onClick={callPredict} disabled={loading}>{loading ? '呼び出し中...' : '予想を取得'}</button>
+
+      {error && <div className="error">{error}</div>}
+
+      {result && (
+        <div className="result">
+          <h2>予想結果 — {result.race_id}</h2>
+          <ol>
+            {result.predictions.map(p=> (
+              <li key={p.horse_id}>{p.horse_name || p.horse_id} — {Math.round(p.prob_win*10000)/100}%</li>
+            ))}
+          </ol>
+        </div>
+      )}
+
+      <style jsx>{`
+        .container{max-width:800px;margin:40px auto;padding:20px;border-radius:12px;background:#fff;box-shadow:0 6px 18px rgba(0,0,0,0.08)}
+        input, textarea{width:100%;padding:8px;margin:6px 0 12px;border-radius:6px;border:1px solid #ddd}
+        button{padding:10px 16px;border-radius:8px;border:none;background:#2563eb;color:#fff}
+        .error{color:#b91c1c}
+      `}</style>
+    </div>
+  )
+}
+
+# /frontend/styles/globals.css
+html,body,#__next{height:100%}
+body{font-family:system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial;margin:0;background:#f3f4f6}
+
+# --- GitHub Pages への静的デプロイ手順 ---
+# 1) frontend フォルダで `npm install` を実行
+# 2) `npm run build` を実行して Next.js をビルド
+# 3) `npm run export` を実行すると `out/` フォルダが生成される（静的エクスポート）
+# 4) `out/` の中身を GitHub の `gh-pages` ブランチに push すれば GitHub Pages で公開できます。
+#    - 例: `git subtree push --prefix frontend/out origin gh-pages`
+# 5) なお Vercel を使えばより簡単に `next build` を提供してくれるので、API と連携する場合は Vercel 推奨。
+
+# --- GitHub Actions: モデル学習→アーティファクト保存 (テンプレート) ---
+# .github/workflows/train_and_store.yml
+# このワークフローは push 時に学習スクリプトを実行し、model.xgb を artifact として保存します。
+
+# name: Train and Store Model
+# on: [push]
+# jobs:
+#   train:
+#     runs-on: ubuntu-latest
+#     steps:
+#       - uses: actions/checkout@v3
+#       - name: Set up Python
+#         uses: actions/setup-python@v4
+#         with:
+#           python-version: '3.11'
+#       - name: Install deps
+#         run: pip install -r requirements.txt
+#       - name: Train
+#         run: python JRA_AI_Predictor_prototype.py --train data/train.csv --model_out model/model.xgb --save_meta
+#       - name: Upload artifact
+#         uses: actions/upload-artifact@v4
+#         with:
+#           name: model-xgb
+#           path: model/model.xgb
+
+# --- 次に僕がやること: ---
+# A) Render向けのデプロイ手順書をユーザー向けに整形して出力（完了）
+# B) フロントエンドのファイルを canvas に追加済み（上）
+# C) GitHub Actions テンプレートを canvas に追加済み（上）
+# D) 次のステップ: 実際に GitHub にプッシュして Render デプロイを試すか、
+#    または僕が生成したファイルをさらに微調整して GUI/管理画面を作ります。
+
+# ---------------------------------------------------------------------------
+
+# --- Dockerfile ---
+# (FastAPI + Uvicorn + XGBoost)
+# build with: docker build -t jra-ai-predictor:latest .
+FROM python:3.11-slim
+WORKDIR /app
+
+# system deps for xgboost (if needed) and common libs
+RUN apt-get update && apt-get install -y build-essential git && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . /app
+
+# Expose port used by uvicorn
+EXPOSE 8000
+
+CMD ["uvicorn", "JRA_AI_Predictor_prototype:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+
+# --- docker-compose.yml (for local development) ---
+# use: docker-compose up --build
+version: '3.8'
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./:/app
+    environment:
+      - PYTHONUNBUFFERED=1
+
+# --- Render deployment (Docker) ---
+# On Render.com, create a new Web Service and connect to GitHub repo. Use Dockerfile.
+# Example service settings:
+# - Environment: Docker
+# - Start Command: (use Docker CMD)
+# - Port: 8000
+
+# --- requirements.txt ---
+# (placed at repo root)
+pandas
+numpy
+scikit-learn
+xgboost
+fastapi
+uvicorn[standard]
+pydantic
+
+# --- Next.js フロントエンド (静的エクスポート可能な構成) ---
+# ファイル群を /frontend ディレクトリに作成する想定
+# main files added to the canvas: /frontend/pages/index.js, /frontend/pages/_app.js, /frontend/styles/globals.css
+# (このフロントエンドは /predict API を呼び出すだけの最小実装。完成したら `npm run build && npm run export` で静的ファイルを出力し、GitHub Pages に配置できます。)
+
+# --- data_pipeline.py ---
+# (スケルトン) -- 定期的にnetkeiba/JRA-VANからデータを取得しCSVを生成
+# 注意: netkeibaのスクレイピングは利用規約に注意。JRA-VANは商用利用での正式API推奨。
+
+# --- multi_class_notes.md ---
+# モデルを多クラス化するための最小変更点（train_xgb_model 内）:
+# 1) 目的変数を finish_pos (1,2,3,4...) のまま使う
+# 2) xgboost params: objective = 'multi:softprob', num_class = N_CLASSES
+# 3) 学習時のデータラベルは 0..num_class-1 に変換
+# 4) predict の出力は各クラスの確率配列 (馬ごとに1着確率を取り出すか、総合スコア化)
+
+# --- repo structure suggestion ---
+# / (repo root)
+# ├─ JRA_AI_Predictor_prototype.py
+# ├─ requirements.txt
+# ├─ Dockerfile
+# ├─ docker-compose.yml
+# ├─ model/  (保存された model.xgb と meta.json を置く)
+# ├─ data/   (raw CSVs, processed CSVs)
+# ├─ scripts/
+# │   ├─ data_pipeline.py
+# │   └─ train_and_save.sh
+# └─ frontend/ (Next.js app)
+
+# --- デプロイ手順（高レベル） ---
+# 1) GitHub リポジトリを作成して上記ファイルを全て追加(Push)
+# 2) Render / Railway / Cloud Run のいずれかで Docker デプロイ
+#    - Render: New -> Web Service -> Connect Repo -> Docker
+#    - Railway: Create Project -> Deploy from GitHub (detect Dockerfile)
+#    - Cloud Run: Build a container image and deploy (gcloud build, gcloud run deploy)
+# 3) デプロイされたURLを取得（これが API エンドポイントになります）
+# 4) frontend を静的生成して GitHub Pages にアップ、または Vercel にデプロイしてAPIのURLを設定
+
+# --- 次に僕がやること（このまま自動で生成） ---
+# - frontend の Next.js 最小実装を canvas に追加済み
+# - dockerfile/compose, requirements.txt, data_pipeline のスケルトンを追加済み
+# - 次は: Render 向けの step-by-step デプロイ手順を詳細に作成し、フロントエンドを GitHub Pages 用にエクスポートする手順を出します。
+
+# ---------------------------------------------------------------------------
